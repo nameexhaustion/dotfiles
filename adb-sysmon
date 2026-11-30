@@ -77,84 +77,137 @@ if [[ -z $ANDROID_SERIAL ]]; then
       echo "sysmon: $n devices attached; set ANDROID_SERIAL to one of them" >&2
       exit 1
     fi
-    # Each device's name (Settings → About), its marketing name, its model and
-    # its boot id, asked of all of them at once.
-    if (( n > 1 )); then say "Asking the $n devices who they are…"; else say "Asking the device who it is…"; fi
+    # The picker is drawn at once; each device's row fills in as its answer
+    # arrives (its name from Settings → About, its marketing name, its model and
+    # its boot id, all asked at once), so a slow one holds no other up. Until then
+    # a row shows the serial and "asking…" and can be picked (it's then labelled
+    # by serial, as when no answer comes). Nothing polls: the queries and a key
+    # reader (a job's stdin is /dev/null, so it reads the terminal from fd 3)
+    # report as lines on one FIFO, held open read-write on fd 4 so a writer never
+    # blocks and the reader never sees EOF, and the main loop sleeps in read.
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"; unsay' EXIT
+    tty=$(stty -g)
+    pids=()
+    cleanup() {
+      kill "${pids[@]}" 2>/dev/null
+      stty "$tty" <&3 2>/dev/null; tput cnorm >&2
+      rm -rf "$tmp"; unsay
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM HUP
+    mkfifo "$tmp/ev"
+    exec 3<&0 4<>"$tmp/ev"
+    names=() markets=() models=() pending=() here=
     for i in "${!serials[@]}"; do
-      timeout 3 adb -s "${serials[i]}" shell 'settings get global device_name; getprop ro.config.marketing_name;
+      names[i]=${serials[i]} markets[i]= models[i]= pending[i]=1
+      { timeout 3 adb -s "${serials[i]}" shell 'settings get global device_name; getprop ro.config.marketing_name;
         echo "$(getprop ro.product.manufacturer) $(getprop ro.product.model)"; getprop ro.product.model;
-        cat /proc/sys/kernel/random/boot_id' > "$tmp/$i" 2>/dev/null &
+        cat /proc/sys/kernel/random/boot_id' > "$tmp/$i" 2>/dev/null
+        echo "d$i" >&4; } &
+      pids+=($!); disown
     done
-    wait
-    names=() markets=() models=() here=
-    for i in "${!serials[@]}"; do
-      { read -r name; read -r market; read -r fallback; read -r model; read -r boot; } < "$tmp/$i"
+    # Keys as lines "k<key>", an arrow's escape sequence put together.
+    {
+      while IFS= read -rsn1 key <&3; do
+        if [[ $key == $'\e' ]]; then read -rsn2 -t 0.05 rest <&3; key+=$rest; fi
+        printf 'k%s\n' "$key" >&4
+      done
+    } &
+    pids+=($!); disown
+    stty -echo
+    tput civis >&2
+
+    load() {    # device i has answered (or not): take in its file
+      local name market fallback model boot
+      { read -r name; read -r market; read -r fallback; read -r model; read -r boot; } < "$tmp/$1"
       [[ $name == null ]] && name=
       [[ -z $market ]] && market=$fallback
       [[ $market == "$name" ]] && market=
-      names[i]=${name:-${market:-${serials[i]}}} markets[i]=$market models[i]=$model
-      [[ -z $here ]] && is_this "${serials[i]}" "$boot" && here=$i
-    done
-    rm -rf "$tmp"
-    unsay
-
-    # As xp-deploy lists them: this device first, tagged, and when adb has no
-    # connection to it a placeholder in its place that can't be picked (index n).
-    # Then the others.
-    order=() tag=0
-    if [[ $here ]]; then order=("$here"); tag=1
-    elif [[ $android ]]; then order=("$n"); tag=1
-    fi
-    for i in "${!serials[@]}"; do [[ $i == "$here" ]] || order+=("$i"); done
-    m=${#order[@]}
+      names[$1]=${name:-${market:-${serials[$1]}}} markets[$1]=$market models[$1]=$model pending[$1]=
+      [[ -z $here ]] && is_this "${serials[$1]}" "$boot" && here=$1
+    }
 
     # Columns padded by what they take on screen (wc -L): 荣耀 is two columns a character.
     width() { printf %s "$1" | wc -L; }
     pad() { printf '%s%*s' "$1" $(( $2 - $(width "$1") )) ''; }
-    wn=0 wm=0 wd=0
-    for i in "${!serials[@]}"; do
-      (( $(width "${names[i]}") > wn )) && wn=$(width "${names[i]}")
-      (( $(width "${markets[i]}") > wm )) && wm=$(width "${markets[i]}")
-      (( ${#models[i]} > wd )) && wd=${#models[i]}
-    done
-    rows=()
-    for i in "${!serials[@]}"; do
-      t=; (( tag )) && if [[ $i == "$here" ]]; then t='(this device)  '; else t=$(pad '' 15); fi
-      rows[i]="$t$(pad "${names[i]}" $wn)\e[22m   $(pad "${markets[i]}" $wm)   $(pad "${models[i]}" $wd)   \e[2m${serials[i]}"
-    done
-    rows[n]="(this device)  $(pad '' $wn)   $(pad '' $wm)   $(pad '' $wd)   not connected (run ~/adb)"
 
-    # sel is a place in order; the placeholder, only ever first, is stepped over.
-    sel=0; (( order[0] == n )) && sel=1
-    tput civis >&2
-    trap 'tput cnorm >&2' EXIT
-    printf '\e[1mWhich device?\e[0m  \e[2m↑/↓ move · Enter pick · q quit\e[0m\n\n' >&2
-    while :; do
+    # As xp-deploy lists them: this device first, tagged, and when adb has no
+    # connection to it a placeholder in its place that can't be picked (index n).
+    # Then the others. Redone whenever an answer comes, as it can change all of it.
+    layout() {
+      order=() tag=0
+      if [[ $here ]]; then order=("$here"); tag=1
+      elif [[ $android ]]; then order=("$n"); tag=1
+      fi
+      for i in "${!serials[@]}"; do [[ $i == "$here" ]] || order+=("$i"); done
+      m=${#order[@]}
+      wn=0 wm=0 wd=0
+      for i in "${!serials[@]}"; do
+        (( $(width "${names[i]}") > wn )) && wn=$(width "${names[i]}")
+        (( $(width "${markets[i]}") > wm )) && wm=$(width "${markets[i]}")
+        (( ${#models[i]} > wd )) && wd=${#models[i]}
+      done
+      rows=()
+      for i in "${!serials[@]}"; do
+        t=; (( tag )) && if [[ $i == "$here" ]]; then t='(this device)  '; else t=$(pad '' 15); fi
+        if [[ ${pending[i]} ]]; then rows[i]="$t$(pad "${names[i]}" $wn)\e[22m   \e[2masking…"
+        else rows[i]="$t$(pad "${names[i]}" $wn)\e[22m   $(pad "${markets[i]}" $wm)   $(pad "${models[i]}" $wd)   \e[2m${serials[i]}"
+        fi
+      done
+      rows[n]="(this device)  $(pad '' $wn)   $(pad '' $wm)   $(pad '' $wd)   not connected (run ~/adb)"
+    }
+
+    # The rows over the last ones (shown: how many lines they took, 0 the first
+    # time, when the title goes up too); fewer now clears what's left below.
+    shown=0
+    draw() {
+      if (( shown == 0 )); then
+        printf '\e[1mWhich device?\e[0m  \e[2m↑/↓ move · Enter pick · q quit\e[0m\n\n' >&2
+      else printf '\e[%dA' $shown >&2
+      fi
       for (( k = 0; k < m; k++ )); do
         i=${order[k]}
         if (( i == n )); then printf '   \e[2m%s\e[0m\e[K\n' "${rows[i]}"
-        elif (( k == sel )); then printf '\e[7m ▸ \e[1m%b \e[0m\e[K\n' "${rows[i]}"
+        elif (( i == sel )); then printf '\e[7m ▸ \e[1m%b \e[0m\e[K\n' "${rows[i]}"
         else printf '   \e[1m%b\e[0m\e[K\n' "${rows[i]}"
         fi
       done >&2
-      IFS= read -rsn1 key
-      if [[ $key == $'\e' ]]; then read -rsn2 -t 0.05 rest; key+=$rest; fi
-      case $key in
-        $'\e[A'|$'\eOA'|k) step=$(( m - 1 ));;
-        $'\e[B'|$'\eOB'|j) step=1;;
-        '') break;;
-        q|$'\e') printf '\e[%dA\e[J' $(( m + 2 )) >&2; exit 1;;
-        *) step=0;;
+      printf '\e[J' >&2
+      shown=$m
+    }
+
+    # sel is a device's index, so it stays on that device when the rows move; the
+    # first one that can be picked at first, and this device once it turns up,
+    # unless a key has moved it already (moved).
+    layout
+    sel=${order[0]}; (( sel == n )) && sel=${order[1]}
+    moved=
+    draw
+    while IFS= read -r ev <&4; do
+      case $ev in
+        d*)
+          load "${ev#d}"
+          layout
+          [[ -z $moved && $here ]] && sel=$here
+          draw;;
+        k*)
+          key=${ev#k}
+          case $key in
+            $'\e[A'|$'\eOA'|k) step=-1;;
+            $'\e[B'|$'\eOB'|j) step=1;;
+            '') break;;
+            q|$'\e') printf '\e[%dA\e[J' $(( shown + 2 )) >&2; exit 1;;
+            *) step=0;;
+          esac
+          for (( k = 0; k < m; k++ )); do [[ ${order[k]} == "$sel" ]] && break; done
+          (( k = (k + step + m) % m, order[k] == n && (k = (k + step + m) % m) ))
+          sel=${order[k]} moved=1
+          draw;;
       esac
-      (( sel = (sel + step) % m, order[sel] == n && (sel = (sel + step) % m) ))
-      printf '\e[%dA' $m >&2
     done
-    printf '\e[%dA\e[J' $(( m + 2 )) >&2    # the DEVICE line says which it was
-    tput cnorm >&2
-    trap - EXIT
-    sel=${order[sel]}
+    printf '\e[%dA\e[J' $(( shown + 2 )) >&2    # the DEVICE line says which it was
+    cleanup; trap - EXIT INT TERM HUP
+    exec 3<&- 4<&-
     export ANDROID_SERIAL=${serials[sel]} label=${names[sel]}
   fi
 fi
