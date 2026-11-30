@@ -129,7 +129,15 @@ if [[ -z $ANDROID_SERIAL ]]; then
 
     # Columns padded by what they take on screen (wc -L): 荣耀 is two columns a character.
     width() { printf %s "$1" | wc -L; }
-    pad() { printf '%s%*s' "$1" $(( $2 - $(width "$1") )) ''; }
+    # A cell: cut to $2 columns, with … when it doesn't fit, then padded to them.
+    pad() {
+      local s=$1
+      if (( $(width "$s") > $2 )); then
+        while (( $(width "$s") > $2 - 1 )); do s=${s%?}; done
+        s+=…
+      fi
+      printf '%s%*s' "$s" $(( $2 - $(width "$s") )) ''
+    }
 
     # As xp-deploy lists them: this device first, tagged, and when adb has no
     # connection to it a placeholder in its place that can't be picked (index n).
@@ -141,16 +149,29 @@ if [[ -z $ANDROID_SERIAL ]]; then
       fi
       for i in "${!serials[@]}"; do [[ $i == "$here" ]] || order+=("$i"); done
       m=${#order[@]}
-      wn=0 wm=0 wd=0
+      # Widths start at a guess that fits most devices (Galaxy S25 FE, samsung
+      # SM-S731B), so answers coming in don't shift the columns; only a longer
+      # one widens them. Rows still asking don't count.
+      wn=20 wm=18 wd=10
       for i in "${!serials[@]}"; do
+        [[ ${pending[i]} ]] && continue
         (( $(width "${names[i]}") > wn )) && wn=$(width "${names[i]}")
         (( $(width "${markets[i]}") > wm )) && wm=$(width "${markets[i]}")
         (( ${#models[i]} > wd )) && wd=${#models[i]}
       done
+      # Longer ones are cut (…) past 28, 20 and 12 columns, and the row is kept
+      # inside the terminal: the name column gives way first (to 12), then the
+      # marketing name's (to 10). The serial is never cut.
+      (( wn > 28 )) && wn=28; (( wm > 20 )) && wm=20; (( wd > 12 )) && wd=12
+      ws=0
+      for i in "${!serials[@]}"; do (( ${#serials[i]} > ws )) && ws=${#serials[i]}; done
+      over=$(( 3 + tag * 15 + wn + 3 + wm + 3 + wd + 3 + ws + 1 - ${COLUMNS:-$(tput cols 2>/dev/null || echo 80)} ))
+      while (( over > 0 && wn > 12 )); do (( wn--, over-- )); done
+      while (( over > 0 && wm > 10 )); do (( wm--, over-- )); done
       rows=()
       for i in "${!serials[@]}"; do
         t=; (( tag )) && if [[ $i == "$here" ]]; then t='(this device)  '; else t=$(pad '' 15); fi
-        if [[ ${pending[i]} ]]; then rows[i]="$t$(pad "${names[i]}" $wn)\e[22m   \e[2masking…"
+        if [[ ${pending[i]} ]]; then rows[i]="$t\e[22;2m$(pad 'asking…' $wn)   $(pad '' $wm)   $(pad '' $wd)   ${serials[i]}"
         else rows[i]="$t$(pad "${names[i]}" $wn)\e[22m   $(pad "${markets[i]}" $wm)   $(pad "${models[i]}" $wd)   \e[2m${serials[i]}"
         fi
       done
