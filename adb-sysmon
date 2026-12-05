@@ -140,17 +140,39 @@ if [[ -z $ANDROID_SERIAL ]]; then
       [[ -z $here ]] && is_this "${serials[$1]}" "$boot" && here=$1
     }
 
-    # Columns padded by what they take on screen (wc -L): 荣耀 is two columns a character.
-    width() { printf %s "$1" | wc -L; }
-    # A cell: cut to $2 columns, with … when it doesn't fit, then padded to them.
-    pad() {
-      local s=$1
-      if (( $(width "$s") > $2 )); then
-        while (( $(width "$s") > $2 - 1 )); do s=${s%?}; done
-        s+=…
-      fi
-      printf '%s%*s' "$s" $(( $2 - $(width "$s") )) ''
+    # What a string takes on screen, in w: 荣耀 is two columns a character, a
+    # combining mark none. No fork (wc -L in a $(…) was ~20 ms a call on the
+    # tablet, a layout made ~50, and keys waited behind each answer's), and
+    # remembered, since the same names are measured at every answer.
+    declare -A widths
+    width() {
+      [[ -z $1 ]] && { w=0; return; }
+      w=${widths[$1]-}; [[ $w ]] && return
+      local s=$1 i c; w=0
+      for (( i = 0; i < ${#s}; i++ )); do
+        printf -v c %d "'${s:i:1}"
+        if (( c >= 0x300 && c <= 0x36F )); then continue
+        elif (( (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) ||
+                (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE4F) || (c >= 0xFF00 && c <= 0xFF60) ||
+                (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x1F300 && c <= 0x1F64F) || (c >= 0x1F900 && c <= 0x1F9FF) ||
+                (c >= 0x20000 && c <= 0x3FFFD) )); then (( w += 2 ))
+        else (( w++ ))
+        fi
+      done
+      widths[$1]=$w
     }
+    # A cell added to row: $1 cut to $2 columns, with … when it doesn't fit, then padded to them.
+    cell() {
+      local s=$1 fill
+      width "$s"
+      if (( w > $2 )); then
+        while width "$s"; (( w > $2 - 1 )); do s=${s%?}; done
+        s+=…; width "$s"
+      fi
+      printf -v fill '%*s' $(( $2 - w )) ''
+      row+=$s$fill
+    }
+    cols=${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}
 
     # As xp-deploy lists them: this device first, tagged, and when adb has no
     # connection to it a placeholder in its place that can't be picked (index n).
@@ -168,8 +190,8 @@ if [[ -z $ANDROID_SERIAL ]]; then
       wn=20 wm=18 wd=10
       for i in "${!serials[@]}"; do
         [[ ${pending[i]} ]] && continue
-        (( $(width "${names[i]}") > wn )) && wn=$(width "${names[i]}")
-        (( $(width "${markets[i]}") > wm )) && wm=$(width "${markets[i]}")
+        width "${names[i]}"; (( w > wn )) && wn=$w
+        width "${markets[i]}"; (( w > wm )) && wm=$w
         (( ${#models[i]} > wd )) && wd=${#models[i]}
       done
       # Longer ones are cut (…) past 28, 20 and 12 columns, and the row is kept
@@ -178,17 +200,22 @@ if [[ -z $ANDROID_SERIAL ]]; then
       (( wn > 28 )) && wn=28; (( wm > 20 )) && wm=20; (( wd > 12 )) && wd=12
       ws=0
       for i in "${!serials[@]}"; do (( ${#serials[i]} > ws )) && ws=${#serials[i]}; done
-      over=$(( 3 + tag * 15 + wn + 3 + wm + 3 + wd + 3 + ws + 1 - ${COLUMNS:-$(tput cols 2>/dev/null || echo 80)} ))
+      over=$(( 3 + tag * 15 + wn + 3 + wm + 3 + wd + 3 + ws + 1 - cols ))
       while (( over > 0 && wn > 12 )); do (( wn--, over-- )); done
       while (( over > 0 && wm > 10 )); do (( wm--, over-- )); done
       rows=()
       for i in "${!serials[@]}"; do
-        t=; (( tag )) && if [[ $i == "$here" ]]; then t='(this device)  '; else t=$(pad '' 15); fi
-        if [[ ${pending[i]} ]]; then rows[i]="$t\e[22;2m$(pad "$( ((pending[i] > 1)) && echo 'asking again…' || echo 'asking…')" $wn)   $(pad '' $wm)   $(pad '' $wd)   ${serials[i]}"
-        else rows[i]="$t$(pad "${names[i]}" $wn)\e[22m   $(pad "${markets[i]}" $wm)   $(pad "${models[i]}" $wd)   \e[2m${serials[i]}"
+        row=; (( tag )) && if [[ $i == "$here" ]]; then row='(this device)  '; else printf -v row '%15s' ''; fi
+        if [[ ${pending[i]} ]]; then
+          row+='\e[22;2m'; if (( pending[i] > 1 )); then cell 'asking again…' $wn; else cell 'asking…' $wn; fi; row+='   '; cell '' $wm; row+='   '; cell '' $wd; row+="   ${serials[i]}"
+        else
+          cell "${names[i]}" $wn; row+='\e[22m   '; cell "${markets[i]}" $wm; row+='   '; cell "${models[i]}" $wd
+          row+="   \e[2m${serials[i]}"
         fi
+        rows[i]=$row
       done
-      rows[n]="(this device)  $(pad '' $wn)   $(pad '' $wm)   $(pad '' $wd)   not connected (run ~/adb)"
+      row='(this device)  '; cell '' $wn; row+='   '; cell '' $wm; row+='   '; cell '' $wd
+      rows[n]="$row   not connected (run ~/adb)"
     }
 
     # The rows over the last ones (shown: how many lines they took, 0 the first
