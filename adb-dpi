@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Show and change the effective DPI of Android displays over ADB."""
+"""Show and change Android display DPI and orientation over ADB."""
 
 import argparse
 import curses
@@ -8,9 +8,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 
 class AdbError(Exception):
@@ -18,6 +19,7 @@ class AdbError(Exception):
 
 
 LOCAL_TAG = "(this device)"
+ROTATION_UNSUPPORTED = "This device's wm help does not advertise per-display rotation"
 
 
 @dataclass
@@ -47,6 +49,7 @@ class Display:
     name: str
     kind: str
     unique_id: str
+    rotation: int | None = field(default=None, compare=False)
 
     @property
     def internal(self):
@@ -156,13 +159,24 @@ def identify_devices(devices):
 
 def parse_displays(output, *, dumpsys=False):
     base_info = "mBaseDisplayInfo=DisplayInfo{"
-    display_id = None
+    override_info = "mOverrideDisplayInfo="
+    display_id = override_id = None
     displays = {}
     for line in output.splitlines():
         line = line.strip()
         if dumpsys:
             if match := re.fullmatch(r"mDisplayId=(\d+)", line):
                 display_id = int(match[1])
+                override_id = None
+            if override_id is not None and line.startswith(override_info):
+                # WindowManager supplies the effective rotation when it overrides the base info.
+                details = line.removeprefix(override_info)
+                if details != "null":
+                    match = DISPLAY_INFO.match(details.removeprefix("DisplayInfo{"))
+                    rotation = parse_rotation(match[2]) if match else None
+                    displays[override_id] = replace(displays[override_id], rotation=rotation)
+                override_id = None
+                continue
             if display_id is None or not line.startswith(base_info):
                 continue
             details = line[len(base_info):]
@@ -182,10 +196,16 @@ def parse_displays(output, *, dumpsys=False):
         kind = re.search(r',\s*type\s+([A-Z_]+)\s*(?:,|\})', info)
         unique_id = re.search(r',\s*uniqueId\s+"([^"]+)"', info)
         displays[display_id] = Display(
-            display_id, name, kind[1] if kind else "", unique_id[1] if unique_id else ""
+            display_id, name, kind[1] if kind else "", unique_id[1] if unique_id else "",
+            parse_rotation(info),
         )
-        display_id = None
+        override_id, display_id = display_id, None
     return sorted(displays.values(), key=lambda display: (not display.internal, display.id))
+
+
+def parse_rotation(info):
+    match = re.search(r",\s*rotation\s+([0-3])\s*(?:,|\})", info)
+    return int(match[1]) if match else None
 
 
 class Android:
@@ -194,6 +214,11 @@ class Android:
         # Android may exit nonzero after printing valid wm help.
         help_text = self.shell("wm", "help", allow_failure=True)
         self.per_display = bool(re.search(r"^\s*density\s+[^\n]*\[-d\s", help_text, re.M))
+        self.rotation_command = None
+        if re.search(r"^\s*user-rotation[ \t]+\[-d\s", help_text, re.M):
+            self.rotation_command = "user-rotation"
+        elif re.search(r"^\s*set-user-rotation[ \t]+\[free\|lock\][ \t]+\[-d\s", help_text, re.M):
+            self.rotation_command = "set-user-rotation"
 
     def shell(self, *args, allow_failure=False):
         return adb("-s", self.serial, "shell", *args, allow_failure=allow_failure)
@@ -205,6 +230,19 @@ class Android:
         if not current:
             raise AdbError("No logical displays found")
         return current
+
+    def current_display(self, display):
+        for current in self.displays():
+            if current == display:
+                return current
+        raise AdbError(f"Display {display.id} changed. Press r to refresh.")
+
+    def set_rotation(self, display, rotation):
+        if self.rotation_command is None:
+            raise AdbError(ROTATION_UNSUPPORTED)
+        selector = ("-d", str(display.id))
+        args = (*selector, "lock") if self.rotation_command == "user-rotation" else ("lock", *selector)
+        self.shell("wm", self.rotation_command, *args, str(rotation))
 
     def density_command(self, display, *args):
         if self.per_display:
@@ -279,7 +317,9 @@ def show_rows(screen, rows, selected, start, room, offset):
     offset = scroll_offset(offset, selected, room, len(rows))
     for index, row in enumerate(rows[offset:offset + room], offset):
         attr = curses.A_REVERSE if selected == index else 0
-        write_line(screen, start + index - offset, row, attr)
+        x = 0
+        for label, style in row:
+            x += write_line(screen, start + index - offset, label, attr | style, x=x)
     return offset
 
 
@@ -362,6 +402,43 @@ def read_displays(device):
     return displays, values
 
 
+def angle(rotation):
+    return f"{90 * rotation}°" if rotation is not None else "—"
+
+
+def apply_density(device, display, dpi):
+    device.current_display(display)
+    device.density_command(display, str(dpi))
+    try:
+        actual = device.read_density(display)
+    except AdbError as error:
+        return str(error), f"Could not verify display {display.id}: {error}"
+    if actual == dpi:
+        return actual, f"Display {display.id} set to {actual} DPI"
+    return actual, f"Display {display.id} reports {actual} DPI (requested {dpi})"
+
+
+def apply_rotation(device, display, rotation):
+    current = device.current_display(display)
+    if current.rotation != rotation:
+        device.set_rotation(current, rotation)
+        try:
+            # Android may publish the effective rotation after wm returns.
+            deadline = time.monotonic() + 0.5
+            while True:
+                current = device.current_display(display)
+                if current.rotation == rotation or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        except AdbError as error:
+            return replace(current, rotation=None), f"Could not verify rotation of display {display.id}: {error}"
+    if current.rotation == rotation:
+        return current, f"Display {display.id} at {angle(rotation)}"
+    if current.rotation is None:
+        return current, f"Display {display.id} rotation unavailable after requesting {angle(rotation)}"
+    return current, f"Display {display.id} reports {angle(current.rotation)} (requested {angle(rotation)})"
+
+
 def edit_displays(screen, target):
     try:
         curses.curs_set(1)
@@ -377,6 +454,7 @@ def edit_displays(screen, target):
     device = Android(target.serial)
     selected = offset = 0
     draft = status = ""
+    previews = {}
     displays, values = [], {}
     try:
         displays, values = read_displays(device)
@@ -399,16 +477,25 @@ def edit_displays(screen, target):
         for display in displays:
             value = values[display.id]
             dpi, detail = (str(value), "") if isinstance(value, int) else ("—", f"  ({value})")
-            rows.append(f" {display.id:>{id_width}}  {dpi:>{dpi_width}} DPI  {display.name}{detail} ")
+            rotation = previews.get(display, display.rotation)
+            hint = f"   {angle(rotation):>4}  "
+            if device.rotation_command is not None and rotation is not None:
+                hint = f" ← {angle(rotation):>4} →"
+            rows.append([
+                (f" {display.id:>{id_width}}  {dpi:>{dpi_width}} DPI  ", 0),
+                (hint, curses.A_BOLD if rotation != display.rotation else 0),
+                (f"  {display.name}{detail} ", 0),
+            ])
         if not rows:
-            rows.append("No displays")
+            rows.append([("No displays", 0)])
         elif height == 2 and status:
-            rows[selected] += f" · {status}"
+            rows[selected].append((f" · {status}", 0))
         offset = show_rows(screen, rows, selected, start, room, offset)
         footer = start + min(room, len(rows)) + gap
         if has_shortcuts:
             write_shortcuts(screen, footer,
-                            (("↑/↓ j/k", "move"), ("Enter", "set"), ("r", "refresh"), ("q", "quit")))
+                            (("↑/↓ j/k", "move"), ("←/→", "rotate"), ("Enter", "apply"),
+                             ("r", "refresh"), ("q", "quit")))
             footer += 1
         if has_status:
             write_line(screen, footer, status)
@@ -427,10 +514,29 @@ def edit_displays(screen, target):
         elif key in (curses.KEY_BACKSPACE, 8, 127):
             draft = draft[:-1]
             status = ""
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            if not displays:
+                status = "No display selected. Press r to refresh."
+                continue
+            display = displays[selected]
+            rotation = previews.get(display, display.rotation)
+            if device.rotation_command is None:
+                status = ROTATION_UNSUPPORTED
+            elif rotation is None:
+                status = f"Display {display.id} rotation unavailable"
+            else:
+                rotation = (rotation + (1 if key == curses.KEY_RIGHT else -1)) % 4
+                if rotation == display.rotation:
+                    previews.pop(display, None)
+                else:
+                    previews[display] = rotation
+                status = ""
         elif key == ord("r"):
             current = displays[selected] if displays else None
             try:
                 displays, values = read_displays(device)
+                previews = {display: previews[display] for display in displays
+                            if display in previews and previews[display] != display.rotation}
                 if current is not None and current not in displays:
                     selected = 0
                     draft = ""
@@ -445,37 +551,47 @@ def edit_displays(screen, target):
                     draft = ""
                 status = str(error)
         elif key in ENTER:
-            if not draft:
-                status = "Enter a DPI value first"
+            display = displays[selected] if displays else None
+            rotation = previews.get(display)
+            if not draft and rotation is None:
+                status = "No changes to apply"
                 continue
-            if not displays:
+            if display is None:
                 status = "No display selected. Press r to refresh."
                 continue
-            display = displays[selected]
-            digits = draft.lstrip("0")
-            if not digits or len(digits) > 10 or not 72 <= int(digits) <= 2147483647:
-                status = "DPI must be between 72 and 2147483647"
-                continue
-            dpi = int(digits)
-            try:
-                if display not in device.displays():
-                    raise AdbError(f"Display {display.id} changed. Press r to refresh.")
-                device.density_command(display, str(dpi))
-            except AdbError as error:
-                status = str(error)
-                continue
-            try:
-                actual = device.read_density(display)
-            except AdbError as error:
-                values[display.id] = str(error)
-                status = f"Could not verify display {display.id}: {error}"
-                continue
-            values[display.id] = actual
-            if actual == dpi:
-                status = f"Display {display.id} set to {actual} DPI"
-                draft = ""
-            else:
-                status = f"Display {display.id} reports {actual} DPI (requested {dpi})"
+            messages = []
+            if draft:
+                digits = draft.lstrip("0")
+                if not digits or len(digits) > 10 or not 72 <= int(digits) <= 2147483647:
+                    status = "DPI must be between 72 and 2147483647"
+                    continue
+                dpi = int(digits)
+                try:
+                    actual, message = apply_density(device, display, dpi)
+                except AdbError as error:
+                    message = str(error)
+                else:
+                    values[display.id] = actual
+                    if actual == dpi:
+                        draft = ""
+                messages.append(message)
+            if rotation is not None:
+                rotation_applied = False
+                try:
+                    current, message = apply_rotation(device, display, rotation)
+                except AdbError as error:
+                    message = str(error)
+                else:
+                    displays[selected] = current
+                    rotation_applied = current.rotation == rotation
+                    if rotation_applied:
+                        previews.pop(display)
+                if message not in messages:
+                    if rotation_applied or draft:
+                        messages.append(message)
+                    else:
+                        messages.insert(0, message)
+            status = " · ".join(messages)
         else:
             selected = move_selection(key, selected, len(displays))
 
