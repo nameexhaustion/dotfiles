@@ -97,13 +97,25 @@ if [[ -z $ANDROID_SERIAL ]]; then
     trap 'exit 130' INT TERM HUP
     mkfifo "$tmp/ev"
     exec 3<&0 4<>"$tmp/ev"
+    # A device that doesn't answer within 3 s (one on Wi-Fi waking up can take
+    # longer) is asked again, with 10 s each time, up to 4 times; meanwhile its
+    # row says so ("r", retrying), and after the last "f" (failed) leaves it
+    # labelled by serial. An answer is taken only when the whole query succeeded.
     names=() markets=() models=() pending=() here=
     for i in "${!serials[@]}"; do
       names[i]=${serials[i]} markets[i]= models[i]= pending[i]=1
-      { timeout 3 adb -s "${serials[i]}" shell 'settings get global device_name; getprop ro.config.marketing_name;
-        echo "$(getprop ro.product.manufacturer) $(getprop ro.product.model)"; getprop ro.product.model;
-        cat /proc/sys/kernel/random/boot_id' > "$tmp/$i" 2>/dev/null
-        echo "d$i" >&4; } &
+      {
+        for t in 3 10 10 10 10; do
+          if timeout $t adb -s "${serials[i]}" shell 'settings get global device_name; getprop ro.config.marketing_name;
+            echo "$(getprop ro.product.manufacturer) $(getprop ro.product.model)"; getprop ro.product.model;
+            cat /proc/sys/kernel/random/boot_id' > "$tmp/$i" 2>/dev/null; then
+            echo "d$i" >&4; exit
+          fi
+          echo "r$i" >&4
+          sleep 1    # a quick failure (connection refused) doesn't spin
+        done
+        : > "$tmp/$i"; echo "f$i" >&4
+      } &
       pids+=($!); disown
     done
     # Keys as lines "k<key>", an arrow's escape sequence put together.
@@ -123,6 +135,7 @@ if [[ -z $ANDROID_SERIAL ]]; then
       [[ $name == null ]] && name=
       [[ -z $market ]] && market=$fallback
       [[ $market == "$name" ]] && market=
+      [[ -z $boot ]] && name=${serials[$1]} market='(no answer)'
       names[$1]=${name:-${market:-${serials[$1]}}} markets[$1]=$market models[$1]=$model pending[$1]=
       [[ -z $here ]] && is_this "${serials[$1]}" "$boot" && here=$1
     }
@@ -171,7 +184,7 @@ if [[ -z $ANDROID_SERIAL ]]; then
       rows=()
       for i in "${!serials[@]}"; do
         t=; (( tag )) && if [[ $i == "$here" ]]; then t='(this device)  '; else t=$(pad '' 15); fi
-        if [[ ${pending[i]} ]]; then rows[i]="$t\e[22;2m$(pad 'asking…' $wn)   $(pad '' $wm)   $(pad '' $wd)   ${serials[i]}"
+        if [[ ${pending[i]} ]]; then rows[i]="$t\e[22;2m$(pad "$( ((pending[i] > 1)) && echo 'asking again…' || echo 'asking…')" $wn)   $(pad '' $wm)   $(pad '' $wd)   ${serials[i]}"
         else rows[i]="$t$(pad "${names[i]}" $wn)\e[22m   $(pad "${markets[i]}" $wm)   $(pad "${models[i]}" $wd)   \e[2m${serials[i]}"
         fi
       done
@@ -206,8 +219,11 @@ if [[ -z $ANDROID_SERIAL ]]; then
     draw
     while IFS= read -r ev <&4; do
       case $ev in
-        d*)
-          load "${ev#d}"
+        r*)
+          pending[${ev#r}]=2
+          layout; draw;;
+        [df]*)
+          load "${ev#?}"
           layout
           [[ -z $moved && $here ]] && sel=$here
           draw;;
