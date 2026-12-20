@@ -207,10 +207,9 @@ if [[ -z $ANDROID_SERIAL ]]; then
       for i in "${!serials[@]}"; do
         row=; (( tag )) && if [[ $i == "$here" ]]; then row='(this device)  '; else printf -v row '%15s' ''; fi
         if [[ ${pending[i]} ]]; then
-          row+='\e[22;2m'; if (( pending[i] > 1 )); then cell 'asking again…' $wn; else cell 'asking…' $wn; fi; row+='   '; cell '' $wm; row+='   '; cell '' $wd; row+="   ${serials[i]}"
+          row+='\e[22;2m'; if (( pending[i] > 1 )); then cell 'asking again…' $wn; else cell 'asking…' $wn; fi; row+='   '; cell '' $wm; row+='   '; cell '' $wd
         else
           cell "${names[i]}" $wn; row+='\e[22m   '; cell "${markets[i]}" $wm; row+='   '; cell "${models[i]}" $wd
-          row+="   \e[2m${serials[i]}"
         fi
         rows[i]=$row
       done
@@ -229,8 +228,8 @@ if [[ -z $ANDROID_SERIAL ]]; then
       for (( k = 0; k < m; k++ )); do
         i=${order[k]}
         if (( i == n )); then printf '   \e[2m%s\e[0m\e[K\n' "${rows[i]}"
-        elif (( i == sel )); then printf '\e[7m ▸ \e[1m%b \e[0m\e[K\n' "${rows[i]}"
-        else printf '   \e[1m%b\e[0m\e[K\n' "${rows[i]}"
+        elif (( i == sel )); then printf '\e[7m ▸ \e[1m%b   \e[22m%s \e[0m\e[K\n' "${rows[i]}" "${serials[i]}"
+        else printf '   \e[1m%b   \e[2m%s\e[0m\e[K\n' "${rows[i]}" "${serials[i]}"
         fi
       done >&2
       printf '\e[J' >&2
