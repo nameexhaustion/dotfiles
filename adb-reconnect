@@ -14,6 +14,8 @@ A port given is tried first; if adbd isn't there (it moved), every port is
 scanned. A connection to the host that adb already has online is kept.
 On a terminal, a status line on stderr shows how far it has got.
 """
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import errno, ipaddress, os, re, resource, select, socket, struct, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -175,8 +177,11 @@ def resolve(name, port):
 
 def adb(*args):
     # No stdin: adb shell/exec-out forward it to the device, eating keys typed meanwhile.
-    r = subprocess.run(['adb', *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
-    return (r.stdout + r.stderr).strip()
+    r = subprocess.run(['adb', *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30 if args[0] == "connect" else 10)
+    output = (r.stdout + r.stderr).strip()
+    if args[0] == 'devices' and r.returncode:
+        raise RuntimeError(output or 'adb devices failed')
+    return output
 
 
 def port_of(serial):
@@ -206,9 +211,57 @@ def boot_id():
 
 
 def is_mine(target, serial):
-    """Whether an online serial is the target (always off this machine, or when our boot id can't be read)."""
-    mine = boot_id() if target.local else None
-    return mine is None or adb('-s', serial, 'exec-out', 'cat /proc/sys/kernel/random/boot_id') == mine
+    """Return None when either boot id is unavailable."""
+    if not target.local:
+        return True
+    mine = boot_id()
+    if not mine:
+        return None
+    remote = adb('-s', serial, 'exec-out', 'cat /proc/sys/kernel/random/boot_id')
+    if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', remote):
+        return None
+    return remote == mine
+
+
+def settle(target, serial, state):
+    for _ in range(20):
+        if state not in ('connecting', 'authorizing'):
+            break
+        time.sleep(0.25)
+        state = connections(target).get(serial)
+    return state
+
+
+def cache_path():
+    root = os.getenv('XDG_CACHE_HOME') or Path.home() / '.cache'
+    return Path(root) / 'adb-reconnect' / 'port'
+
+
+def cached_port():
+    try:
+        data = cache_path().read_bytes() if cache_path().stat().st_size <= 6 else b''
+        if data.strip().isdigit() and 0 < int(data) <= 65535:
+            return int(data)
+    except (OSError, RuntimeError):
+        pass
+
+
+def success(target, serial, started):
+    if target.local:
+        try:
+            path = cache_path()
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as tmp:
+                try:
+                    tmp.write(str(port_of(serial)))
+                    tmp.close()
+                    os.replace(tmp.name, path)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+        except (OSError, RuntimeError):
+            pass
+    report(serial, time.monotonic() - started)
+    return 0
 
 
 def open_ports(target):
@@ -341,22 +394,38 @@ def report(serial, took):
           f'  android: {p("ro.build.version.release")} (SDK {p("ro.build.version.sdk")})')
 
 
+def authorization_hint(target, serial):
+    return (f'{serial} is adbd but this host is not authorized: accept the prompt on the '
+                f'device, or pair first (adb pair {target.serial_host}:<pairing port>)')
+
+
 def connect(target):
     t = time.monotonic()
     others = set()                          # ports of other devices (forwarded): left alone, skipped
     progress('checking adb\'s connections')
+    last = None
     for serial, state in connections(target).items():
-        if state != 'device':
-            adb('disconnect', serial)       # a port adbd no longer listens on
-        elif is_mine(target, serial):
-            report(serial, time.monotonic() - t)
-            return 0
-        else:
+        state = settle(target, serial, state)
+        if state == 'offline':
+            adb('disconnect', serial)
+        elif state == 'device':
+            mine = is_mine(target, serial)
+            if mine:
+                return success(target, serial, t)
+            if mine is None:
+                last = f'{serial}: cannot verify boot id'
             others.add(port_of(serial))
+        elif state:
+            last = authorization_hint(target, serial) if state == 'unauthorized' else f'{serial}: {state}'
+            others.add(port_of(serial))
+    if target.local and target.port is None:
+        target.port = cached_port()
     if target.port in others:
-        say(f'{target.serial(target.port)} is another device (boot id): skipped')
+        say(f'{target.serial(target.port)} already connected: skipped')
 
     for port in candidates(target, others):
+        if port in others:
+            continue
         serial = target.serial(port)
         progress.prefix = ''
         progress(f'connecting {serial}')
@@ -364,20 +433,33 @@ def connect(target):
             if attempt:
                 time.sleep(0.5)
             out = adb('connect', serial)
-            state = connections(target).get(serial)
+            state = settle(target, serial, connections(target).get(serial))
             if state or not out.startswith('failed to connect'):
                 break
-        if state == 'device' and is_mine(target, serial):
-            report(serial, time.monotonic() - t)
-            return 0
+        if state == 'device':
+            mine = is_mine(target, serial)
+            if mine:
+                return success(target, serial, t)
+            if mine is None:
+                last = f'{serial}: cannot verify boot id'
+                others.add(port)
+                continue
+        else:
+            detail = ': '.join(filter(None, (state, out))) or 'no transport'
+            last = f'{serial}: {detail}'
+        if state in ('connecting', 'authorizing'):
+            others.add(port)
+            continue
         adb('disconnect', serial)
         if state == 'device':
             say(f'{serial} is another device (boot id): skipped')
             others.add(port)
         elif state == 'unauthorized' or 'authenticate' in out:
-            say(f'{serial} is adbd but this host is not authorized: accept the prompt on the '
-                f'device, or pair first (adb pair {target.serial_host}:<pairing port>)')
+            say(authorization_hint(target, serial))
             return 1
+    if last:
+        say(last)
+        return 1
     say(f'no adbd on {target.name}'
         + (f' but other devices\' (by boot id, ports {sorted(others)})' if others else '')
         + ': is wireless debugging on?')
@@ -397,6 +479,10 @@ def main(args):
         return f'{name}: {e.strerror or e}'
     try:
         return connect(target)
+    except subprocess.TimeoutExpired as e:
+        return f'adb {e.cmd[1]} timed out after {e.timeout}s'
+    except RuntimeError as e:
+        return str(e)
     except Unreachable as e:
         hint = '' if port else '; if a firewall drops the scan, give the port'
         return f'{name} is unreachable ({e}){hint}'
