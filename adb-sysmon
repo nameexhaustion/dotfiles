@@ -14,10 +14,8 @@
 # Rates (CPU %, network, the battery's average current) are deltas against the
 # previous snapshot, kept on the device in /data/local/tmp/sysmon/state.<id>:
 # one id per `sysmon N`, one shared by single snapshots, so two copies running
-# at once don't take each other's baseline. The battery current comes from
-# pw.dex (sysmon-pw.dex beside this script, from sysmon-Pw.java), run with
-# app_process, since sysfs's power_supply is closed to the shell user; without it
-# the rest still works.
+# at once don't take each other's baseline. Read battery current from batteryproperties.
+# Fall back to sysmon-pw.dex beside this script when the service fails.
 #
 # Generic Android (toybox, mksh, dumpsys) except where noted: the thermal zone
 # names, core_ctl's parked cores and the GPU's kgsl are Qualcomm's, and the surface sensors are
@@ -46,7 +44,16 @@ fi
 # greyed-out placeholder that the cursor passes over.
 if [[ -z $ANDROID_SERIAL ]]; then
   say "Looking for devices…"
-  mapfile -t serials < <(adb devices 2>/dev/null | awk 'NR > 1 && $2 == "device" { print $1 }')
+  listing=$(timeout -k 2 6 adb devices)
+  status=$?
+  if (( status )); then
+    unsay
+    reason="failed"
+    (( status == 124 || status == 137 )) && reason="timed out"
+    echo "sysmon: adb devices $reason" >&2
+    exit "$status"
+  fi
+  mapfile -t serials < <(awk 'NR > 1 && $2 == "device" { print $1 }' <<< "$listing")
   n=${#serials[@]} ask=
   # This device, as ~/adb tells it: the one whose kernel's boot id is ours, or
   # when ours can't be read, the one on a loopback address. On an Android kernel
@@ -351,12 +358,17 @@ dexsum=none
 [[ -f $dex ]] && dexsum=$(md5sum < "$dex" | cut -d' ' -f1)
 
 # The serial the DEVICE line shows (the device's own when adb picked the only one).
-serial=${ANDROID_SERIAL:-$(adb get-serialno 2>/dev/null)}
+serial=$ANDROID_SERIAL
+if [[ -z $serial ]]; then
+  serial=$(timeout -k 2 5 adb get-serialno 2>/dev/null)
+  [[ $? != 124 ]] || echo "sysmon: get-serialno timed out" >&2
+fi
 
 # Passed as an argument, not on stdin: the jobs it runs would read stdin too.
 script="T=$T; ID=${SYSMON_ID:-once}; DEX=$dexsum; COLS=${cols:-80}; COLOR=$color; SERIAL=$(printf %q "$serial"); $(cat <<'EOF'
-# Exit 3, before printing anything, when the device's pw.dex isn't ours.
-[ $DEX = none ] || [ "$(md5sum $T/pw.dex 2>/dev/null | cut -d' ' -f1)" = $DEX ] || exit 3
+# Request a dex upload only if the service fails.
+dex_ok=1
+[ $DEX = none ] || [ "$(md5sum $T/pw.dex 2>/dev/null | cut -d' ' -f1)" = $DEX ] || dex_ok=0
 
 # adbd lets a command run on when its client goes away, so the snapshot ends
 # itself: after 15 s (it takes ~1.5) whatever's still running of it, a hung
@@ -377,13 +389,15 @@ WD=$!
 S=$T/state.$ID
 mkdir -p $S
 snapshot() {
-  flock 9
-  R=$(mktemp -d $T/run.XXXXXX)
+  flock 9 || return 1
+  touch "$S" || return 1
+  rm -f "$S/disk.new" "$S/stat.new" "$S/gpu.new" "$S/net.new" "$S/power.new" || return 1
+  R=$(mktemp -d $T/run.XXXXXX) || return 1
   # mksh exits with the EXIT trap's last status, so it's kept by hand: a
   # snapshot the watchdog stopped ends 1, not 0.
-  trap 'st=${st:-$?}; rm -rf $R; kill $WD 2>/dev/null; exit $st' EXIT
+  trap 'st=${st:-$?}; rm -rf "$R"; kill "$WD" 2>/dev/null; exit "$st"' EXIT
   trap 'st=1; exit 1' HUP INT TERM
-  cd $R
+  cd "$R" || return 1
   find $T -maxdepth 1 \( -name 'run.*' -o -name 'state.*' \) -mmin +1440 -exec rm -rf {} + 2>/dev/null
 
   # Every awk below reads these: H heading, W warning, A alarm, D dim, N reset.
@@ -418,15 +432,34 @@ snapshot() {
     function join(a, n,   s, i) { for (i = 1; i <= n; i++) s = s (i > 1 ? "   \001" : "") a[i]; return s }
   '
 
-  # The slow ones (app_process ~1.3 s, top ~0.4 s each) run while the rest is
-  # read. Waited for by pid: a bare wait would sit out the watchdog too.
-  [ $DEX = none ] || CLASSPATH=$T/pw.dex app_process / Pw > cur 2>/dev/null &
-  jobs=$!
-  top -b -n 1 -q -o PID,%CPU,RES,NAME -s 2 > top 2>/dev/null &
-  jobs="$jobs $!"
+  # Check current before advancing any baseline. A stale dex needs a retry
+  # only on devices with no service reading. Wait by pid to skip the watchdog.
+  (
+    service call batteryproperties 1 i32 2 2>/dev/null | awk '
+      /^ *0x[0-9a-fA-F]+:/ {
+        for (i = 2; i <= NF && length($i) == 8 && $i ~ /^[0-9a-fA-F]+$/; i++) {
+          x = 0
+          for (j = 1; j <= 8; j++) x = x * 16 + index("0123456789abcdef", tolower(substr($i,j,1))) - 1
+          w[++n] = x
+        }
+      }
+      END {
+        if (n < 5 || w[1] || w[2] || w[3] != 1) exit 1
+        if (w[5] == 0 && w[4] < 2147483647) printf "%.0f\n", w[4]
+        else if (w[5] == 4294967295 && w[4] > 2147483648) printf "%.0f\n", w[4] - 4294967296
+        else exit 1
+      }' > cur
+    [ ! -s cur ] || touch service-cur
+    if [ ! -s cur ] && [ "$DEX" != none ] && [ "$dex_ok" = 1 ]; then
+      CLASSPATH=$T/pw.dex app_process / Pw > cur 2>/dev/null
+    fi
+  ) &
+  currentJob=$!
   top -b -n 1 -q -o PID,%CPU,RES,NAME -s 3 > topmem 2>/dev/null &
-  jobs="$jobs $!"
+  topJob=$!
 
+  wait "$currentJob"
+  [ -s cur ] || [ "$dex_ok" = 1 ] || { wait "$topJob"; exit 3; }
   {
   # --- THERMAL: sysfs zones (m°C) grouped by block, and the framework's throttling status.
   # Where the zones are closed to the shell (MediaTek's: the TB336FU, the LDY-AN00),
@@ -434,25 +467,75 @@ snapshot() {
   # or more is a placeholder (the TB336FU's power amplifier, on a tablet with no modem).
   dumpsys thermalservice > th 2>/dev/null
   throttle=$(awk '
-    /^Thermal Status:/ { split("none light moderate severe critical emergency shutdown", s, " "); st = s[$3 + 1] }
-    /^Current temperatures from HAL/ { cur = 1; next }
-    cur && /mStatus=[1-9]/ {
-      match($0, /mValue=[^,]*/); if (substr($0, RSTART + 7, RLENGTH - 7) + 0 >= 125) next
-      match($0, /mName=[^,]*/); hot = hot (hot ? ", " : "") substr($0, RSTART + 6, RLENGTH - 6)
+    /^[[:space:]]*Thermal Status:/ { split("none light moderate severe critical emergency shutdown", s, " "); st = s[$3 + 1] }
+    /^[[:space:]]*Current temperatures from HAL/ { cur = 1; next }
+    cur && /^[[:space:]]*Temperature[{]/ && /mStatus=[1-9]/ {
+      match($0, /mValue=[^,]*/); value = substr($0, RSTART + 7, RLENGTH - 7)
+      if (value !~ /^-?[0-9]+([.][0-9]+)?$/ || value + 0 <= -40 || value + 0 >= 125) next
+      match($0, /mName=[^,]*/); name = substr($0, RSTART + 6, RLENGTH - 6)
+      flagged[name] = value + 0
+      names[++n] = name
+      next
     }
-    cur && !/Temperature/ { cur = 0 }
+    cur && /^[[:space:]]*Temperature[{]/ { next }
+    /^[[:space:]]*Temperature static thresholds from HAL/ { cur = 0; limits = 1; next }
+    limits && /^[[:space:]]*TemperatureThreshold/ {
+      match($0, /mName=[^,]*/); name = substr($0, RSTART + 6, RLENGTH - 6)
+      if (name in flagged) {
+        checkLimits("mHotThrottlingThresholds=", 1)
+        checkLimits("mColdThrottlingThresholds=", 0)
+      }
+      next
+    }
+    { cur = limits = 0 }
+    function checkLimits(key, high,    pos, list, count, i, v) {
+      pos = index($0, key "[")
+      if (!pos) return
+      list = substr($0, pos + length(key) + 1)
+      sub(/\].*/, "", list)
+      count = split(list, values, ",")
+      for (i = 2; i <= count && i <= 7; i++) {
+        v = values[i]; gsub(/[[:space:]]/, "", v)
+        if (v !~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/) continue
+        known[name] = 1
+        if (high ? flagged[name] >= v + 0 : flagged[name] <= v + 0) crossed[name] = 1
+      }
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        name = names[i]
+        if (!seen[name]++ && (!known[name] || crossed[name])) hot = hot (hot ? ", " : "") name
+      }
+    }
     END { printf "%s%s", st, hot ? " (" hot ")" : "" }' th)
+  for zone in /sys/class/thermal/thermal_zone*; do
+    read -r sensor < "$zone/type" || continue
+    case $sensor in
+      pm*_tz|dcxo*)
+        for trip in "$zone"/trip_point_*_temp; do
+          [ -r "$trip" ] || continue
+          echo "$zone/trip:$(cat "$trip"):$(cat "${trip%_temp}_type")"
+        done ;;
+    esac
+  done > trips 2>/dev/null
   grep -H . /sys/class/thermal/thermal_zone*/type /sys/class/thermal/thermal_zone*/temp 2>/dev/null |
   awk -F: -v throttle="$throttle" "$LIB"'
     FILENAME == "th" {
-      if (/^Current temperatures from HAL/) { cur = 1; next }
-      if (!cur || !/Temperature/) { cur = 0; next }
-      match($0, /mValue=[^,]*/); t = substr($0, RSTART + 7, RLENGTH - 7) + 0
-      match($0, /mType=[^,]*/); ht = substr($0, RSTART + 6, RLENGTH - 6) + 0
-      if (t < 125) { hn++; hal[hn] = t; htype[hn] = ht }
+      if (/^[[:space:]]*Current temperatures from HAL/) { cur = 1; next }
+      if (!cur || !/^[[:space:]]*Temperature[{]/) { cur = 0; next }
+      if (!match($0, /mValue=-?[0-9]+([.][0-9]+)?,/)) next
+      t = substr($0, RSTART + 7, RLENGTH - 8) + 0
+      if (!match($0, /mType=-?[0-9]+,/)) next
+      ht = substr($0, RSTART + 6, RLENGTH - 7) + 0
+      if (t > -40 && t < 125) { hn++; hal[hn] = t; htype[hn] = ht }
       next
     }
     { split($1, p, "/"); z = p[5] }
+    $1 ~ /trip$/ {
+      if ($2 > 0 && (!low[z] || $2 < low[z])) low[z] = $2
+      if ($3 == "passive" && $2 > 0 && (!passive[z] || $2 < passive[z])) passive[z] = $2
+      next
+    }
     $1 ~ /type$/ { type[z] = $2; next }
     { temp[z] = $2 }
     function grp(n) {
@@ -470,7 +553,7 @@ snapshot() {
     # Silicon is fine well past what the case and the battery should reach.
     function deg(t, chip,   s) {
       s = sprintf("%.0f", t)
-      return t >= (chip ? 85 : 45) ? alarm(s) : t >= (chip ? 70 : 40) ? warn(s) : s
+      return t >= (chip ? 85 : 45) ? alarm(s) : t >= (chip ? 70 : 43) ? warn(s) : s
     }
     function add(g, t) {
       if (!(g in mx) || t > mx[g]) mx[g] = t
@@ -498,7 +581,12 @@ snapshot() {
         n = type[z]; if (temp[z] == "") continue
         t = temp[z] / 1000; one[n] = t
         sys = 1
-        g = grp(n); if (g != "") add(g, t)
+        g = grp(n)
+        if (g == "PMIC") {
+          trip = (passive[z] ? passive[z] : low[z]) / 1000
+          risk = t - (trip ? trip : 85)
+          if (!pm || risk > worst) { pm = 1; worst = risk; pmTemp = t }
+        } else if (g != "") add(g, t)
       }
       if (!sys) for (i = 1; i <= hn; i++) {
         t = hal[i]; ty = htype[i]
@@ -508,7 +596,8 @@ snapshot() {
           if (!(n in one) || t > one[n]) one[n] = t
         }
       }
-      head("THERMAL", "throttling " (throttle == "" ? warn("unknown") : throttle == "none" ? dim("none") : alarm(throttle)))
+      split(throttle, tier, " ")
+      head("THERMAL", "throttling " (throttle == "" ? warn("unknown") : tier[1] == "none" ? dim(throttle) : tier[1] == "light" ? throttle : tier[1] == "moderate" ? warn(throttle) : alarm(throttle)))
       split("CPU GPU NPU Memory SoC SoC_rails Modem/RF Camera", order, " ")
       for (i = 1; i in order; i++) {
         g = order[i]; gsub(/_/, " ", g); if (!(g in mx)) continue
@@ -517,9 +606,9 @@ snapshot() {
       }
       row("Surface", pairs("hot_pock:hotspot system_h:inside lcd:screen shell_front:front shell_back:back shell_frame:frame front_temp:front back_temp:back user_temp:user skin-msm-therm:skin hal_skin:skin"))
       s = pairs("charger:charger battery:battery usb_port:usb-port")
-      if ("PMIC" in mx) s = s (s != "" ? "   \001" : "") "PMIC " deg(mx["PMIC"], 1)
+      if (pm) s = s (s != "" ? "   \001" : "") "PMIC " (worst >= 0 ? alarm(sprintf("%.0f", pmTemp)) : worst >= -15 ? warn(sprintf("%.0f", pmTemp)) : sprintf("%.0f", pmTemp))
       row("Charging", s)
-    }' - th
+    }' - trips th
   echo
 
   # --- CPU: each cluster's cores' use since the last snapshot, its clock and its
@@ -534,6 +623,8 @@ snapshot() {
     echo "$p/cpuinfo_max_freq:$(cat $p/cpuinfo_max_freq 2>/dev/null)"; done > $T/cpumax
   { grep -H . /sys/devices/system/cpu/cpufreq/policy*/related_cpus /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq \
       /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq; cat $T/cpumax; } > freq 2>/dev/null
+  : > "$S/stat.new" || return 1
+  cat /proc/stat > stat 2>/dev/null || : > stat || return 1
   awk -v st=$S/stat "$LIB"'
     BEGIN { while ((getline l < st) > 0) { split(l, f, " "); pt[f[1]] = f[2]; pi[f[1]] = f[3]; had = 1 } }
     FILENAME == "park" {
@@ -542,36 +633,48 @@ snapshot() {
       next
     }
     FILENAME == "freq" { split($0, p, "/"); split($0, v, ":"); sub(/:.*/, "", p[8]); pol[p[7]] = 1; val[p[7], p[8]] = v[2]; next }
-    /^cpu/ {
-      t = 0; for (i = 2; i <= NF; i++) t += $i; idle = $5 + $6
-      print $1, t, idle > (st ".new")
-      dt = t - pt[$1]; di = idle - pi[$1]; u[$1] = dt > 0 ? 100 * (dt - di) / dt : 0
+    /^cpu[0-9]* / {
+      if (NF < 9) next
+      t = 0; for (i = 2; i <= 9; i++) t += $i; idle = $5 + $6
+      printf "%s %.0f %.0f\n", $1, t, idle > (st ".new")
+      if (had && !($1 in pt)) next
+      dt = t - pt[$1]; di = idle - pi[$1]; if (dt <= 0) next
+      u[$1] = di < 0 ? 100 : di > dt ? 0 : 100 * (dt - di) / dt
+      valid[$1] = had && di >= 0 && di <= dt
     }
     END {
       getline la < "/proc/loadavg"; split(la, L, " ")
-      head("CPU", sprintf("%.0f%% busy%s   \001load %s / %s / %s", u["cpu"], had ? "" : " since boot", L[1], L[2], L[3]))
+      head("CPU", !("cpu" in u) ? "busy unknown" : sprintf("%.0f%% busy%s   \001load %s / %s / %s", u["cpu"], had ? "" : " since boot", L[1], L[2], L[3]))
       for (q in pol) order[substr(q, 7) + 0] = q
       for (i = 0; i < 64; i++) {
         if (!(i in order)) continue; q = order[i]
-        nc = split(val[q, "related_cpus"], c, " "); cells = ""; np = npart = 0
+        nc = split(val[q, "related_cpus"], c, " "); cells = ""; busy = np = npart = 0
         for (j = 1; j <= nc; j++) {
           k = "cpu" c[j]
           if (k in parked) { cells = cells warn(" park"); np++; continue }
+          if (!(k in u)) { cells = cells "    ?"; continue }
+          if (valid[k] && u[k] >= 90) busy = 1
           s = sprintf("%4.0f%%", u[k])
           if (k in partly) { s = warn(s); npart++ } else if (u[k] >= 90) s = ENVIRON["H"] s ENVIRON["N"]
           cells = cells s
         }
         cells = cells sprintf("%*s", 32 - 5 * nc, "")    # not %-32s: that would count the colour codes
         cur = val[q, "scaling_cur_freq"] / 1e6; hw = val[q, "cpuinfo_max_freq"] / 1e6; cap = val[q, "scaling_max_freq"] / 1e6
-        s = sprintf("%.2f of %.2f GHz", cur, hw)
-        # The cap is left out where it is closed to the shell (mtk-cpufreq-hw).
-        if (val[q, "scaling_max_freq"] != "" && cap < hw) s = s ",\001 " warn(sprintf("capped at %.2f", cap))
+        s = (cur > 0 ? sprintf("%.2f", cur) : "?") " of " (hw > 0 ? sprintf("%.2f", hw) : "?") " GHz"
+        khz = val[q, "scaling_cur_freq"] + 0
+        limit = val[q, "scaling_max_freq"] + 0
+        maximum = val[q, "cpuinfo_max_freq"] + 0
+        if (limit > 0) {
+          if (limit < maximum && khz * 100 >= limit * 99)
+            s = warn(s ",\001 " sprintf("capped at %.2f GHz", cap))
+        } else if (busy && khz > 0 && maximum - khz >= 300000)
+          s = warn(s ",\001 possible throttling")
         if (np) s = s ",\001 " warn(np == nc ? "all parked" : np " parked")
         if (npart) s = s ",\001 " warn(npart " partly parked")
         row("cpu" c[1] "-" c[nc], cells " \001" s)
       }
-    }' freq park /proc/stat
-  mv $S/stat.new $S/stat
+    }' freq park stat || return 1
+  mv $S/stat.new $S/stat || return 1
   echo
 
   # --- GPU: how busy, the apps keeping it busy, and the memory it holds.
@@ -587,6 +690,7 @@ snapshot() {
   cat /sys/class/kgsl/kgsl-3d0/gpubusy > kgsl 2>/dev/null
   dumpsys gpu --gpuwork > gwork 2>/dev/null
   dumpsys gpu 2>/dev/null | grep -m1 '^Global total:' > gmem
+  : > "$S/gpu.new" || return 1
   awk -v st=$S/gpu "$LIB"'
     BEGIN { while ((getline l < st) > 0) { split(l, f, " "); if (f[1] == "t") pt = f[2]; else pa[f[1]] = f[2]; had = 1 }
             getline up < "/proc/uptime"; split(up, U, " "); now = U[1]
@@ -626,8 +730,8 @@ snapshot() {
         a[i] = sprintf("%s %.0f%%", n, ash[i])
       }
       if (na) { row("Apps", join(a, i - 1)); print "" }
-    }' pkgs kgsl gmem gwork
-  [ -f $S/gpu.new ] && mv $S/gpu.new $S/gpu
+    }' pkgs kgsl gmem gwork || return 1
+  mv $S/gpu.new $S/gpu || return 1
 
   # --- MEMORY: a line, then each xp instance (dev.nxs.xp and its clones
   # dev.nxs.xp.<name>), from its uid's memory cgroup, which holds every process
@@ -673,9 +777,20 @@ snapshot() {
     }
     /^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ { m[$1] = $2 / 1048576 }
     END {
-      free = sprintf("%.1f", m["MemAvailable:"])
-      head("MEMORY", (m["MemAvailable:"] < 1 ? warn(free) : free) sprintf(" of %.1f GB free   \001swap %.1f of %.1f GB used",
-        m["MemTotal:"], m["SwapTotal:"] - m["SwapFree:"], m["SwapTotal:"]))
+      haveRam = m["MemTotal:"] > 0 && ("MemAvailable:" in m)
+      haveSwap = m["SwapTotal:"] > 0 && ("SwapFree:" in m)
+      ram = m["MemTotal:"]; avail = m["MemAvailable:"]
+      swap = m["SwapTotal:"]; left = m["SwapFree:"]
+      critical = haveRam && haveSwap && left < swap * .1 && avail < ram * .1
+      free = sprintf("%.1f", avail)
+      if (haveRam && avail < ram * .1) free = critical ? alarm(free) : warn(free)
+      label = haveRam ? free sprintf(" of %.1f GB available", ram) : "unknown"
+      if (haveSwap) {
+        used = sprintf("%.1f", swap - left)
+        if (left < swap * .2) used = critical ? alarm(used) : warn(used)
+        label = label "   \001swap " used sprintf(" of %.1f GB used", swap)
+      }
+      head("MEMORY", label)
       if (!("task_struct" in n) || threads == "" || cpus == "") exit
       nc = split(cpus, r, ","); idle = -1    # "0-7" or "0-3,6"
       for (i = 1; i <= nc; i++) { split(r[i], e, "-"); idle += (e[2] == "" ? 1 : e[2] - e[1] + 1) }
@@ -724,20 +839,22 @@ snapshot() {
       if (n || hd) print ""
     }' procmem pkgs
   # --- NETWORK: a line.
+  : > "$S/net.new" || return 1
+  cat /proc/net/dev > net 2>/dev/null || : > net || return 1
   awk -v st=$S/net "$LIB"'
     BEGIN { while ((getline l < st) > 0) { split(l, f, " "); pr[f[1]] = f[2]; ptx[f[1]] = f[3]; pts = f[4] }
             getline up < "/proc/uptime"; split(up, U, " "); now = U[1] }
-    /:/ { sub(/:/, " "); if ($1 ~ /^(lo|dummy|ip6|sit|ifb|bond)/ || $2 == 0) next
-          print $1, $2, $10, now > (st ".new")
-          if (pts && now > pts && ($1 in pr))
+    /:/ { sub(/:/, " "); if ($1 ~ /^(lo|dummy|ip6|sit|ifb|bond)/ || ($2 == 0 && $10 == 0)) next
+          printf "%s %s %s %.2f\n", $1, $2, $10, now > (st ".new")
+          if (pts && now > pts && ($1 in pr) && $2 >= pr[$1] && $10 >= ptx[$1])
             ifs[++n] = sprintf("%s %.0f/%.0f %s", $1,
               ($2 - pr[$1]) / 1024 / (now - pts), ($10 - ptx[$1]) / 1024 / (now - pts), dim("kB/s rx/tx")) }
-    END { head("NETWORK", n ? join(ifs, n) : dim("rates from the next snapshot")) }' /proc/net/dev
-  mv $S/net.new $S/net
-  } > out
+    END { head("NETWORK", !NR ? dim("unknown") : n ? join(ifs, n) : dim("rates from the next snapshot")) }' net || return 1
+  mv $S/net.new $S/net || return 1
+  } > out || return 1
 
   # --- DEVICE: whose stats these are. Then POWER, once the battery current is in.
-  wait $jobs
+  wait "$topJob"
   # Its name (Settings → About), its marketing name (Honor's; the maker's
   # otherwise), its model, Android release and adb serial.
   market=$(getprop ro.config.marketing_name)
@@ -756,78 +873,136 @@ snapshot() {
   echo
   # The battery's voltage and the charger's from sysfs where it's open (the
   # PKM110's power_supply, the TB336FU's battery): uV, or mV (OPLUS's battery).
-  dumpsys battery | awk -v cur="$(cat cur 2>/dev/null)" -v dex=$DEX -v avg=$S/avg -v ua=$T/ua -v inv=$T/inv \
+  serviceCur=0
+  [ ! -f service-cur ] || serviceCur=1
+  dumpsys battery | awk -v serviceCur=$serviceCur -v maker="$(getprop ro.product.manufacturer)" -v state=$S/power -v now="$(cut -d" " -f1 /proc/uptime)" -v cur="$(cat cur 2>/dev/null)" -v ua=$T/ua -v inv=$T/inv \
     -v bv="$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)" \
     -v cv="$(cat /sys/class/power_supply/usb/voltage_now 2>/dev/null)" "$LIB"'
+    function absval(x) { return x < 0 ? -x : x }
     function mv(x) { return x > 100000 ? x / 1000 : x }
-    /^ *Charge counter:/ { cc = $3 }
+    /^ *Charge counter:/ && $3 ~ /^[0-9]+$/ { cc = $3 }
     /^ *Charger voltage :/ { cv = $4 * 1000 }    # OPLUS, mV
     /^ *Max charging current:/ { mi = $4 } /^ *Max charging voltage:/ { maxv = $4 }
-    /^ *level:/ { lvl = $2 } /^ *voltage:/ { v = $2 } /^ *temperature:/ { t = $2 / 10 }
+    /^ *level:/ && $2 ~ /^[0-9]+$/ { lvl = $2 }
+    /^ *voltage:/ && $2 ~ /^[0-9]+$/ { v = $2 }
+    /^ *temperature:/ && $2 ~ /^-?[0-9]+$/ { t = $2 / 10; haveTemp = 1 }
     /^ *AC powered: true/ { src = src "/AC" } /^ *USB powered: true/ { src = src "/USB" }
     /^ *Wireless powered: true/ { src = src "/wireless" } /^ *Dock powered: true/ { src = src "/dock" }
-    /^ *status:/ { split("? unknown charging discharging not-charging full", s, " "); st = s[$2 + 1] }
+    /^ *(AC|USB|Wireless|Dock) powered: (true|false)/ { fresh = 1 }
+    /^ *scale:/ { scale = $2 }
+    /^ *status:/ { status = $2; split("? unknown charging discharging not-charging full", s, " "); st = s[$2 + 1] }
     END {
       # OPLUS gives the voltage in whole volts (4), sysfs in full.
       if (v < 100) v = bv > 0 ? mv(bv) : v * 1000
-      head("POWER", sprintf("%d%%, %s", lvl, st))
-      row("Battery", sprintf("%.2f V, %.0f °C", v / 1000, t))
-      # Drivers report the charge counter in uAh (as Android documents) or mAh
-      # (as some vendors do), and the current in uA or mA, not always matching:
-      # the LDY-AN00 gives uAh and mA. A counter over 100,000 is uAh. A current
-      # over 30,000 is uA (30 A is beyond any battery here), which the device
-      # remembers in $T/ua; below that it is mA until such a reading is seen.
-      # Android has + as into the battery, but some drivers have it the other
-      # way (OPLUS: the PKM110 gives +600 mA unplugged). Nothing charges the
-      # battery without a charger, so the sign is taken from any snapshot with
-      # no source, whatever its status (the CPH2343 says not-charging, not
-      # discharging, when unplugged), and remembered in $T/inv (1 inverted,
-      # 0 not) for when it is plugged in. Retaken each time, so a reading that
-      # straddles an unplug is put right by the next.
-      mah = cc > 100000 ? cc / 1000 : cc
-      if (cur !~ /^-?[0-9]+$/) row("Flow", warn("current unavailable") " \001" dim(dex == "none" ? "(no pw.dex)" : "(pw.dex gave nothing)"))
+      if (scale > 0 && lvl != "") lvl = lvl * 100 / scale
+      head("POWER", (lvl == "" ? "unknown" : sprintf("%d%%", lvl)) ", " (st ? st : "unknown"))
+      row("Battery", (v > 0 ? sprintf("%.2f V", v / 1000) : "voltage unknown") ", " (haveTemp ? sprintf("%.0f °C", t) : "temperature unknown"))
+
+      mah = lvl > 0 && cc * 100 / lvl > 100000 ? cc / 1000 : cc
+      getline old < state; close(state)
+      split(old, prev, " ")
+      micro = (getline x < ua) > 0; close(ua)
+      milli = prev[6] + 0
+      neg = (getline x < inv) > 0 && x == 1; close(inv)
+      if (cur !~ /^-?[0-9]+$/ || cur <= -2147483648 || cur >= 2147483647) row("Flow", warn("current unavailable"))
       else {
-        micro = (getline x < ua) > 0; close(ua)
-        if (!micro && (cur > 30000 || cur < -30000)) { micro = 1; print 1 > ua; close(ua) }
-        ma = micro ? cur / 1000 : cur
-        neg = (getline x < inv) > 0 && x == 1; close(inv)
-        if (src == "" && (ma > 20 || ma < -20) && neg != (ma > 0)) {
-          neg = ma > 0; print neg > inv; close(inv)
+        mag = absval(cur)
+        if (!micro && mag > 30000) {
+          micro = 1; print 1 > ua; close(ua)
         }
-        if (neg) ma = -ma
+        if (!micro && fresh && !src && mag >= 50) milli = 1
+        maker = tolower(maker)
+        paused = !milli && serviceCur && src && maker != "honor" && maker != "huawei" && (status == 4 || status == 5) && mag > 500
+        ma = micro || paused ? cur / 1000 : cur + 0
+        direction = ma > 20 ? 1 : ma < -20 ? -1 : 0
+        if (!fresh || (!src ? status == 2 : status != 2 || cc <= 0)) direction = 0
+        if (direction && prev[1] == direction && prev[2] == (src ? src : "-") && prev[5] == (micro || paused) &&
+            now >= prev[4] && now - prev[4] <= 30 && (!src || cc > prev[3])) {
+          neg = (direction == (src ? -1 : 1)) + 0
+          print neg > inv; close(inv)
+        }
+        if (!src && direction) ma = -absval(ma)
+        else if (neg) ma = -ma
         w = ma * v / 1e6
         if (ma > 20) what = "charging the battery"
         else if (ma >= -20) what = "idle"
         else if (src != "") what = warn("draining: load exceeds charging")
+        else if (!fresh) what = "discharging"
         else what = "system draw"
-        row("Flow", sprintf("%+.1f W ", w) what " \001" dim(sprintf("(%+d mA)", ma)))
+        row("Flow", (v > 0 ? sprintf("%+.1f W ", w) : "") what " \001" dim(sprintf("(%+d mA)", ma)))
         # Time left from the charge counter at the current averaged over the
         # last ~10 s of snapshots, reset when the flow turns.
-        getline pa < avg; close(avg)
+        if (prev[5] == (micro || paused) && prev[8] == neg) pa = prev[7]
         a = (pa != "" && pa * ma > 0) ? 0.8 * pa + 0.2 * ma : ma
-        print a > avg
+
         if (mah > 0 && lvl > 0 && (a > 20 || a < -20)) {
           if (a < 0) { h = mah / -a; to = "to empty" }
           else { h = (mah * 100 / lvl - mah) / a; to = "to full (less as charging tapers)" }
           row("Remaining", sprintf("%dh %02dm %s \001", h, (h - int(h)) * 60, to) dim(sprintf("at %+.0f mA, %.0f of %.0f mAh", a, mah, mah * 100 / lvl)))
         }
       }
+      print direction+0, (src ? src : "-"), cc+0, now, (micro || paused)+0, milli, a+0, neg+0 > (state ".new")
       # The limits of the charger are what the health HAL reports, not what flows:
       # the PKM110 says 22 V x 3.2 A (71 W) on a 5 V bus with charging paused.
       # Some (the LDY-AN00) leave them at 0. The bus voltage where sysfs has it.
-      if (src == "") row("Charger", dim("none"))
+      if (!fresh) row("Charger", warn("unknown"))
+      else if (src == "") row("Charger", dim("none"))
       else {
         c = substr(src, 2) (cv > 0 ? sprintf(", %.2f V now", mv(cv) / 1000) : "") " \001"
         if (mi > 0 && maxv > 0) row("Charger", c dim(sprintf("(reports up to %.1f W: %.1f A x %.2f V)", mi * maxv / 1e12, mi / 1e6, maxv / 1e6)))
         else row("Charger", c dim("(no limits reported)"))
       }
-    }'
+    }' || return 1
+  mv $S/power.new $S/power || return 1
   echo
   cat out
-  echo
+  : > "$S/disk.new" || return 1
+  cat /proc/diskstats > diskstats 2>/dev/null
+  grep -E "^pgpg(in|out) " /proc/vmstat > vmstat 2>/dev/null
+  # /data block counters use 512-byte sectors. VM paging totals use KiB.
+  dev=$(awk '$5 == "/data" { device = $3 } END { print device }' /proc/self/mountinfo 2>/dev/null)
+  df -k /data > space 2>/dev/null
+  awk -v dev="$dev" -v file=$S/disk -v boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "$LIB"'
+    BEGIN {
+      getline line < file; close(file); split(line, old, " ")
+      getline line < "/proc/uptime"; split(line, up, " "); now = up[1]
+      while ((getline line < "space") > 0) {
+        split(line, fields, " ")
+        if (fields[2] > 0 && fields[4] ~ /^[0-9]+$/)
+          space = sprintf("%.1f of %.1f GB free", fields[4] / 1048576, fields[2] / 1048576)
+      }
+    }
+    NF >= 10 && $1 ":" $2 == dev && $6 ~ /^[0-9]+$/ && $10 ~ /^[0-9]+$/ {
+      source = dev; rd = $6 / 2; wr = $10 / 2
+    }
+    /^pgpgin +[0-9]+$/ { pin = $2 }
+    /^pgpgout +[0-9]+$/ { pout = $2 }
+    END {
+      if (!source && pin != "" && pout != "") { source = "vm"; rd = pin; wr = pout }
+      label = space ? space : "space unknown"
+      if (source == "vm") label = label "   \001device-wide"
+      dt = now - old[3]
+      if (source && boot && source == old[1] && boot == old[2] && dt > 0 && rd >= old[4] && wr >= old[5])
+        label = label sprintf("   \001%.0f/%.0f KiB/s r/w", (rd-old[4])/dt, (wr-old[5])/dt)
+      head("/data", label)
+      if (source && boot) printf "%s %s %.2f %.1f %.1f\n", source, boot, now, rd, wr > (file ".new")
+    }' diskstats vmstat || return 1
+  mv "$S/disk.new" "$S/disk" || return 1
+
 
   # --- TOP: by CPU and by memory, side by side when the terminal is wide enough.
-  for f in top topmem; do grep -vE ' (top|sh|awk|grep|app_process|flock|find)$' $f | head -8 > $f.8; done
+  awk '
+    $1 ~ /^[0-9]+$/ && $0 !~ / (top|sh|awk|grep|app_process|flock|find)$/ {
+      if (++n <= 8) print > "topmem.8"
+      j = n <= 8 ? n - 1 : 8
+      while (j && $2 + 0 > score[j]) {
+        rows[j+1] = rows[j]; score[j+1] = score[j]; j--
+      }
+      if (j < 8) { rows[j+1] = $0; score[j+1] = $2 + 0 }
+    }
+    END { for (j = 1; j <= 8 && j <= n; j++) print rows[j] }
+  ' topmem > top.8
+  touch topmem.8
   awk -v cols=$COLS "$LIB"'
     # Rows are padded to the column width w by hand: the header is dimmed,
     # and %-*s would count its colour codes.
@@ -852,7 +1027,9 @@ snapshot() {
     }' top.8 topmem.8 | sed 's/ *$//'
 }
 snapshot 9> $S/lock
-st=$?; kill $WD 2>/dev/null; exit $st
+st=$?; [ -n "$R" ] || kill $WD 2>/dev/null
+[ "$st" = 0 ] || [ "$st" = 3 ] || echo "sysmon: snapshot failed. Check baseline files in $S" >&2
+exit $st
 EOF
 )"
 
@@ -861,13 +1038,26 @@ EOF
 err=$(mktemp)
 trap 'rm -f "$err"; unsay' EXIT
 say "Connecting to ${label:-${serial:-the device}}…"
-out=$(adb shell -n "$script" 2> "$err")
-status=$?
-if (( status == 3 )); then   # the device's pw.dex is missing or stale
-  say "Copying pw.dex to ${label:-${serial:-the device}}…"
-  adb shell -n "mkdir -p $T" 2> "$err" && adb push "$dex" $T/pw.dex > /dev/null 2> "$err" &&
-    out=$(adb shell -n "$script" 2> "$err")
+snapshot() {
+  out=$(timeout -k 2 22 adb shell -n "$script" 2>> "$err")
   status=$?
+  if (( status == 124 || status == 137 )); then
+    echo "sysmon: adb snapshot timed out" >> "$err"
+  fi
+}
+snapshot
+if (( status == 3 )); then
+  say "Copying pw.dex to ${label:-${serial:-the device}}…"
+  timeout -k 2 6 adb shell -n "mkdir -p $T" 2>> "$err" &&
+    timeout -k 2 12 adb push "$dex" $T/pw.dex > /dev/null 2>> "$err"
+  upload=$?
+  if (( upload )); then
+    reason="failed"
+    (( upload == 124 || upload == 137 )) && reason="timed out"
+    echo "sysmon: pw.dex upload $reason. Sampling without dex." >> "$err"
+    script=${script/DEX=$dexsum;/DEX=none;}
+  fi
+  snapshot
 fi
 unsay
 [[ -n $out ]] && printf '%s\n' "$out"
